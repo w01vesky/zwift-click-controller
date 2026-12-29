@@ -83,6 +83,20 @@ https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/ftms-v1-0-
   真实骑行中坡度变大速度会降，发送坡度随之回落（每 2 秒按新速度刷新，
   变化 <0.2% 不发）。手感不对就调质量/CdA/齿比范围，或改模型
 
+## LiveContainer 直装与 AltSource 更新
+
+首次成功发布后，在 LiveContainer 选择从 URL 安装，粘贴以下 IPA 直链，无需解压 Actions artifact。
+
+https://github.com/w01vesky/zwift-click-controller/releases/download/latest/ZwiftClickController-unsigned.ipa
+
+也可在 LiveContainer 或 SideStore 中添加以下 AltSource 源。
+
+https://raw.githubusercontent.com/w01vesky/zwift-click-controller/main/apps.json
+
+每次成功发布都会替换 `latest` 的 IPA。源里的 108490 字节是估算值，实际大小会随构建变化。发布新版时需同步更新 `apps.json` 中的版本、日期和大小。同版本重新构建可能不会触发自动更新，可用直链重新安装。
+
+LiveContainer 内的蓝牙后台能力可能受限，锁屏或切换应用后连接可能中断。正式骑行建议通过 SideStore 独立安装。
+
 ## 编译与安装（GitHub Actions → SideStore）
 
 前提：一个 GitHub 账号（公开仓库 macOS runner 免费；私有仓库消耗

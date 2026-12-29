@@ -1,5 +1,8 @@
 name: Build unsigned IPA
 
+permissions:
+  contents: write
+
 on:
   push:
     branches: [main]
@@ -56,3 +59,11 @@ jobs:
           name: ZwiftClickController-unsigned-ipa
           path: ZwiftClickController-unsigned.ipa
           retention-days: 14
+
+      - name: Publish rolling IPA release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest ZwiftClickController-unsigned.ipa \
+            --target "$GITHUB_SHA" --title "Latest build" --notes "Commit: $GITHUB_SHA"

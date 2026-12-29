@@ -1,0 +1,31 @@
+{
+  "name": "Zwift Click Controller",
+  "identifier": "com.rayben.zwiftclickcontroller.source",
+  "sourceURL": "https://raw.githubusercontent.com/w01vesky/zwift-click-controller/main/apps.json",
+  "apps": [
+    {
+      "name": "Zwift Click Controller",
+      "bundleIdentifier": "com.rayben.zwiftclickcontroller",
+      "developerName": "Rayben",
+      "localizedDescription": "用 Zwift Click v1 控制 FTMS 智能骑行台，支持 24 档虚拟变速、ERG 调瓦及功率、踏频、速度显示。",
+      "iconURL": "https://github.com/w01vesky.png",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "date": "2026-12-29",
+          "downloadURL": "https://github.com/w01vesky/zwift-click-controller/releases/download/latest/ZwiftClickController-unsigned.ipa",
+          "size": 108490,
+          "minOSVersion": "16.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSBluetoothAlwaysUsageDescription": "需要蓝牙连接 Zwift Click 按钮和 FTMS 智能骑行台，读取功率/踏频并控制阻力。",
+          "NSBluetoothPeripheralUsageDescription": "需要蓝牙连接 Zwift Click 按钮和 FTMS 智能骑行台。"
+        }
+      }
+    }
+  ],
+  "news": []
+}
