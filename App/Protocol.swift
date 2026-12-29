@@ -69,8 +69,8 @@ enum ClickProtocol {
                 if field == 2 { minus = (value == 0) }
             case 2: // length-delimited: skip
                 guard let length = readVarint(bytes, &index) else { return nil }
+                guard length <= UInt64(bytes.count - index) else { return nil }
                 index += Int(length)
-                guard index <= bytes.count else { return nil }
             case 5: // 32-bit: skip
                 index += 4
                 guard index <= bytes.count else { return nil }
@@ -92,6 +92,7 @@ enum ClickProtocol {
         while index < bytes.count {
             let byte = bytes[index]
             index += 1
+            guard shift != 63 || byte <= 1 else { return nil }
             result |= UInt64(byte & 0x7F) << shift
             if byte & 0x80 == 0 { return result }
             shift += 7

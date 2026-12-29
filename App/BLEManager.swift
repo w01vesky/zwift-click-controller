@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import CoreBluetooth
 
 enum RideMode: String, CaseIterable, Identifiable {
@@ -17,7 +18,7 @@ enum DeviceState: String {
 /// Connects to a Zwift Click v1 and an FTMS trainer at the same time.
 /// Click +/- shifts virtual gears (free ride) or adjusts target watts
 /// (ERG). All FTMS control-point writes are serialized: the next command
-/// is only sent after the indication for the previous one (or a timeout),
+/// is only sent after a matching indication for the previous one,
 /// because FTMS procedures must not overlap.
 final class BLEManager: NSObject, ObservableObject {
     // MARK: Published UI state
@@ -49,9 +50,11 @@ final class BLEManager: NSObject, ObservableObject {
 
     // FTMS command queue
     private var commandQueue: [Data] = []
-    private var awaitingResponse = false
+    private var pendingOpcode: UInt8?
     private var responseTimeout: DispatchWorkItem?
-    private var trainerControlled = false
+    private enum Phase { case idle, requesting, starting, running, stopping, stopped, failed, resetting }
+    private var phase: Phase = .idle
+    private var stopRequested = false
     private var lastSentGrade: Double?
     private var gradeTimer: Timer?
 
@@ -59,7 +62,8 @@ final class BLEManager: NSObject, ObservableObject {
     private let clickAdvertisedUUID = CBUUID(string: BLEUUIDs.clickAdvertisedService)
     private let ftmsServiceUUID = CBUUID(string: BLEUUIDs.ftmsService)
     private var clickHandshakeSent = false
-    private var controlRequested = false
+    private var asyncReady = false
+    private var syncTXReady = false
 
     override init() {
         super.init()
@@ -70,6 +74,13 @@ final class BLEManager: NSObject, ObservableObject {
     // MARK: - Public actions
 
     func startScanning() {
+        guard phase != .stopping, phase != .resetting else { log("正在停止或断开，请稍后重试"); return }
+        stopRequested = false
+        scanAndConnect()
+        requestTrainerControlIfReady()
+    }
+
+    private func scanAndConnect() {
         wantConnection = true
         guard central.state == .poweredOn else {
             log("蓝牙未就绪（state=\(central.state.rawValue)），等 poweredOn 后自动扫描")
@@ -85,13 +96,9 @@ final class BLEManager: NSObject, ObservableObject {
     func disconnectAll() {
         wantConnection = false
         central.stopScan()
-        gradeTimer?.invalidate()
-        gradeTimer = nil
-        if let p = clickPeripheral { central.cancelPeripheralConnection(p) }
-        if let p = trainerPeripheral { central.cancelPeripheralConnection(p) }
-        clickState = .disconnected
-        trainerState = .disconnected
-        trainerControlled = false
+        let devices = [clickPeripheral, trainerPeripheral].compactMap { $0 }
+        resetDevices()
+        for device in devices { central.cancelPeripheralConnection(device) }
         log("已断开全部连接")
     }
 
@@ -105,6 +112,20 @@ final class BLEManager: NSObject, ObservableObject {
     func shiftDown() { handleMinus() }
 
     func stopTrainer() {
+        guard phase != .stopping else { return }
+        stopRequested = true
+        stopRefresh()
+        commandQueue.removeAll()
+        switch phase {
+        case .running, .starting, .failed:
+            phase = .stopping
+        case .requesting:
+            log("等待控制权后停止")
+            return
+        default:
+            log("停止请求已记录，当前无法或无需重复发送")
+            return
+        }
         enqueueFTMS(FTMSCommand.stopOrPause(pause: false), label: "Stop")
     }
 
@@ -139,7 +160,7 @@ final class BLEManager: NSObject, ObservableObject {
     }
 
     private func applyCurrentModeCommand() {
-        guard trainerControlled else { return }
+        guard phase == .running, !stopRequested else { log("台子未就绪，跳过模式或坡度指令"); return }
         switch mode {
         case .freeRide: sendGrade(force: true)
         case .erg:
@@ -148,7 +169,7 @@ final class BLEManager: NSObject, ObservableObject {
     }
 
     private func sendGrade(force: Bool) {
-        guard trainerControlled else { return }
+        guard phase == .running, !stopRequested else { log("台子未就绪，跳过模式或坡度指令"); return }
         let grade = settings.gradePercent(forGear: gear, speedKmh: speedKmh)
         if !force, let last = lastSentGrade, abs(grade - last) < 0.2 { return }
         lastSentGrade = grade
@@ -170,47 +191,119 @@ final class BLEManager: NSObject, ObservableObject {
     // MARK: - FTMS command queue
 
     private func enqueueFTMS(_ data: Data, label: String) {
+        if data.first == 0x05 || data.first == 0x11 {
+            guard phase == .running, !stopRequested else {
+                log("尚未取得控制权并启动，跳过 " + label)
+                return
+            }
+        }
         log("FTMS → \(label) [\(data.hexString)]")
         commandQueue.append(data)
         pumpQueue()
     }
 
     private func pumpQueue() {
-        guard !awaitingResponse,
+        guard pendingOpcode == nil,
               let peripheral = trainerPeripheral,
               let characteristic = controlPoint,
               !commandQueue.isEmpty else { return }
         let data = commandQueue.removeFirst()
-        awaitingResponse = true
+        pendingOpcode = data.first
         let type: CBCharacteristicWriteType =
             characteristic.properties.contains(.write) ? .withResponse : .withoutResponse
         peripheral.writeValue(data, for: characteristic, type: type)
         responseTimeout?.cancel()
         let timeout = DispatchWorkItem { [weak self] in
-            guard let self, self.awaitingResponse else { return }
-            self.log("FTMS 指令超时未收到 indication，继续下一条")
-            self.awaitingResponse = false
-            self.pumpQueue()
+            guard let self, self.pendingOpcode == data.first else { return }
+            self.abortProcedure("FTMS 超时 " + data.hexString)
         }
         responseTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: timeout)
     }
 
-    private func controlPointResponded(_ response: FTMSControlResponse) {
+    private func stopRefresh() {
+        gradeTimer?.invalidate()
+        gradeTimer = nil
+        lastSentGrade = nil
+    }
+
+    private func resetTrainer() {
+        stopRefresh()
         responseTimeout?.cancel()
-        awaitingResponse = false
-        log(String(format: "FTMS ← opcode 0x%02X %@", response.requestOpcode, response.resultDescription))
-        if response.requestOpcode == 0x00 {
-            if response.succeeded {
-                trainerControlled = true
-                enqueueFTMS(FTMSCommand.startOrResume(), label: "Start/Resume")
-                applyCurrentModeCommand()
-                startGradeTimer()
-            } else {
-                log("Request Control 被拒绝：可能有其他 App/码表正在控台，先断开它们")
-            }
+        responseTimeout = nil
+        pendingOpcode = nil
+        commandQueue.removeAll()
+        controlPoint = nil
+        phase = .idle
+        powerWatts = nil
+        cadenceRpm = nil
+        speedKmh = nil
+        lastGradePercent = nil
+    }
+
+    private func resetClick() {
+        clickSyncRX = nil
+        asyncReady = false
+        syncTXReady = false
+        clickHandshakeSent = false
+        previousClick = ClickState(plusPressed: false, minusPressed: false)
+    }
+
+    private func resetDevices() {
+        resetTrainer()
+        resetClick()
+        trainerPeripheral?.delegate = nil
+        clickPeripheral?.delegate = nil
+        trainerPeripheral = nil
+        clickPeripheral = nil
+        trainerName = ""
+        clickName = ""
+        trainerState = .disconnected
+        clickState = .disconnected
+    }
+
+    // FTMS has no transaction ID. Never reuse the link after an ambiguous write.
+    private func abortProcedure(_ reason: String) {
+        log(reason + "，中止队列并断开，点击扫描并连接重试")
+        resetTrainer()
+        phase = .resetting
+        if let device = trainerPeripheral { central.cancelPeripheralConnection(device) }
+    }
+
+    private func controlPointResponded(_ response: FTMSControlResponse) {
+        guard pendingOpcode == response.requestOpcode else {
+            log("忽略未匹配的 FTMS 响应 " + String(response.requestOpcode))
+            return
         }
-        pumpQueue()
+        responseTimeout?.cancel()
+        pendingOpcode = nil
+        log(String(format: "FTMS ← opcode 0x%02X %@", response.requestOpcode, response.resultDescription))
+        if phase == .stopping && response.requestOpcode != 0x08 {
+            pumpQueue() // Stop follows the outstanding procedure, even if it failed.
+            return
+        }
+        guard response.succeeded else {
+            stopRefresh()
+            commandQueue.removeAll()
+            phase = .failed
+            log("控制流程失败，点击扫描并连接重试")
+            return
+        }
+        switch response.requestOpcode {
+        case 0x00:
+            phase = .starting
+            if stopRequested { stopTrainer() }
+            else { enqueueFTMS(FTMSCommand.startOrResume(), label: "Start/Resume") }
+        case 0x07:
+            phase = .running
+            applyCurrentModeCommand()
+            startGradeTimer()
+        case 0x08:
+            phase = .stopped
+            log("已停止，点击扫描并连接重新启动")
+        default:
+            pumpQueue()
+        }
     }
 
     // MARK: - Logging
@@ -231,8 +324,10 @@ extension BLEManager: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         bluetoothReady = central.state == .poweredOn
         log("蓝牙状态：\(central.state.rawValue)\(bluetoothReady ? " (poweredOn)" : "")")
-        if bluetoothReady && wantConnection {
-            startScanning()
+        if !bluetoothReady {
+            resetDevices()
+        } else if wantConnection {
+            scanAndConnect()
         }
     }
 
@@ -240,6 +335,7 @@ extension BLEManager: CBCentralManagerDelegate {
                         didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any],
                         rssi RSSI: NSNumber) {
+        guard wantConnection, bluetoothReady else { return }
         let advertised = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
         let name = peripheral.name ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? ""
         log("发现设备：\(name.isEmpty ? "(无名)" : name) RSSI \(RSSI) services \(advertised.map { $0.uuidString })")
@@ -273,6 +369,7 @@ extension BLEManager: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard wantConnection, bluetoothReady else { return }
         if peripheral === clickPeripheral {
             clickState = .connected
             log("Click 已连接，discover service")
@@ -299,9 +396,7 @@ extension BLEManager: CBCentralManagerDelegate {
     private func handleDisconnect(_ peripheral: CBPeripheral) {
         if peripheral === clickPeripheral {
             clickState = .disconnected
-            clickSyncRX = nil
-            clickHandshakeSent = false
-            previousClick = ClickState(plusPressed: false, minusPressed: false)
+            resetClick()
             if wantConnection {
                 clickState = .connecting
                 central.connect(peripheral, options: nil) // pending reconnect
@@ -312,13 +407,9 @@ extension BLEManager: CBCentralManagerDelegate {
         }
         if peripheral === trainerPeripheral {
             trainerState = .disconnected
-            controlPoint = nil
-            trainerControlled = false
-            controlRequested = false
-            commandQueue.removeAll()
-            awaitingResponse = false
-            lastSentGrade = nil
-            if wantConnection {
+            let reconnect = wantConnection && bluetoothReady && phase != .resetting
+            resetTrainer()
+            if reconnect {
                 trainerState = .connecting
                 central.connect(peripheral, options: nil)
                 log("台子已挂起重连")
@@ -356,6 +447,7 @@ extension BLEManager: CBPeripheralDelegate {
                 peripheral.setNotifyValue(true, for: characteristic)
             case BLEUUIDs.clickSyncRX:
                 clickSyncRX = characteristic
+                sendClickHandshakeIfReady()
             case BLEUUIDs.indoorBikeData, BLEUUIDs.controlPoint:
                 peripheral.setNotifyValue(true, for: characteristic)
                 if characteristic.uuid.uuidString.uppercased() == BLEUUIDs.controlPoint {
@@ -370,7 +462,7 @@ extension BLEManager: CBPeripheralDelegate {
     }
 
     private func sendClickHandshakeIfReady() {
-        guard !clickHandshakeSent,
+        guard asyncReady, syncTXReady, !clickHandshakeSent,
               let peripheral = clickPeripheral,
               let syncRX = clickSyncRX else { return }
         clickHandshakeSent = true
@@ -381,8 +473,9 @@ extension BLEManager: CBPeripheralDelegate {
     }
 
     private func requestTrainerControlIfReady() {
-        guard !controlRequested, controlPoint != nil else { return }
-        controlRequested = true
+        guard !stopRequested, controlPoint?.isNotifying == true,
+              phase == .idle || phase == .failed || phase == .stopped else { return }
+        phase = .requesting
         enqueueFTMS(FTMSCommand.requestControl(), label: "Request Control")
     }
 
@@ -413,6 +506,7 @@ extension BLEManager: CBPeripheralDelegate {
                 log("Indoor Bike Data 解析失败 [\(value.hexString)]")
             }
         case BLEUUIDs.controlPoint:
+            guard characteristic === controlPoint else { return }
             log("FTMS indication ← [\(value.hexString)]")
             if let response = parseFTMSControlResponse(bytes) {
                 controlPointResponded(response)
@@ -425,6 +519,10 @@ extension BLEManager: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral,
                     didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
         if let error {
+            if characteristic === controlPoint, pendingOpcode != nil {
+                abortProcedure(error.localizedDescription)
+                return
+            }
             log("写入失败 \(characteristic.uuid.uuidString)：\(error.localizedDescription)")
         }
     }
@@ -436,9 +534,13 @@ extension BLEManager: CBPeripheralDelegate {
             return
         }
         log("订阅 \(characteristic.uuid.uuidString) notify=\(characteristic.isNotifying)")
-        guard characteristic.isNotifying else { return }
+
         switch characteristic.uuid.uuidString.uppercased() {
         case BLEUUIDs.clickAsync:
+            asyncReady = characteristic.isNotifying
+            sendClickHandshakeIfReady()
+        case BLEUUIDs.clickSyncTX:
+            syncTXReady = characteristic.isNotifying
             sendClickHandshakeIfReady()
         case BLEUUIDs.controlPoint:
             requestTrainerControlIfReady()
