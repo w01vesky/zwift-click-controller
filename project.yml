@@ -1,0 +1,44 @@
+name: ZwiftClickController
+options:
+  bundleIdPrefix: com.rayben
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+targets:
+  ZwiftClickController:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Click Trainer
+        NSBluetoothAlwaysUsageDescription: 需要蓝牙连接 Zwift Click 按钮和 FTMS 智能骑行台，读取功率/踏频并控制阻力。
+        NSBluetoothPeripheralUsageDescription: 需要蓝牙连接 Zwift Click 按钮和 FTMS 智能骑行台。
+        UIBackgroundModes:
+          - bluetooth-central
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.rayben.zwiftclickcontroller
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+schemes:
+  ZwiftClickController:
+    build:
+      targets:
+        ZwiftClickController: all
+    run:
+      config: Debug
+    archive:
+      config: Release
